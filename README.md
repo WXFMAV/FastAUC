@@ -169,11 +169,11 @@ $$
 - 把 score 域切成 $K$ 个等频桶 $B_1, \ldots, B_K$（边界来自预处理）。
 - Phase-1 在桶内对样本按 score 升序、用 average rank 计算桶内正例 rank 之和
   $\text{LocalRankSumPos}_k$，并统计桶内总数 $n_k$、正例数 $m_k$。
-- Phase-2 按桶序遍历，维护前缀和 $\text{prefix\_n}_k = \sum_{j<k} n_j$，累加
+- Phase-2 按桶序遍历，维护前缀和 $N^{<}_k = \sum_{j<k} n_j$，累加
   $$
-  R = \sum_{k=1}^{K} \bigl( \text{LocalRankSumPos}_k + \text{prefix\_n}_k \cdot m_k \bigr).
+  R = \sum_{k=1}^{K} \bigl( \text{LocalRankSumPos}_k + N^{<}_k \cdot m_k \bigr).
   $$
-  正确性：桶内排名 $r_k$（从 1 起）加上前缀偏移 $\text{prefix\_n}_k$ 就是全局排名。
+  正确性：桶内排名 $r_k$（从 1 起）加上前缀偏移 $N^{<}_k$ 就是全局排名。
 - 桶内的 average-rank tie 修正在 Phase-1 局部完成，跨桶不可能产生 score tie（因为
   桶边界严格升序），所以 $R$ 与全局精确排序结果一致，AUC 无误差。
 

@@ -141,7 +141,7 @@ Fix a `(Grouptime, GroupId, ScoreName, LabelName)` subset. Let:
 - $n$: total number of samples (`CountSample`).
 - $s_i$: score of sample $i$ (`ScoreValue`).
 - $y_i$: label of sample $i$ (`LabelValue`).
-- $m = \#\{i : y_i > 0\}$: number of positives (`CountPositive`).
+- $m = \lvert\{i : y_i > 0\}\rvert$: number of positives (`CountPositive`).
 - $n - m$: number of negatives.
 - Total pair count $P_{\text{total}} = \binom{n}{2} = \dfrac{n(n-1)}{2}$.
 
@@ -200,9 +200,9 @@ $$
   local positive rank-sum $\text{LocalRankSumPos}_k$ with average-rank
   tie correction, plus bucket totals $n_k$ and positive counts $m_k$.
 - Phase 2: walk buckets in order, maintain
-  $\text{prefix\_n}_k = \sum_{j<k} n_j$, and accumulate
+  $N^{<}_k = \sum_{j<k} n_j$, and accumulate
   $$
-  R = \sum_{k=1}^{K} \bigl( \text{LocalRankSumPos}_k + \text{prefix\_n}_k \cdot m_k \bigr).
+  R = \sum_{k=1}^{K} \bigl( \text{LocalRankSumPos}_k + N^{<}_k \cdot m_k \bigr).
   $$
   Correctness: the global rank of a sample equals its in-bucket rank
   (starting at 1) plus the prefix offset.
