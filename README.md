@@ -121,7 +121,7 @@ modelVersion），对每个维度计算独立的 AUC / XAUC。Score / Label 都�
 - $n$：样本总数（`CountSample`）。
 - $s_i$：第 $i$ 个样本的 score（`ScoreValue`）。
 - $y_i$：第 $i$ 个样本的 label（`LabelValue`）。
-- $m = \#\{i : y_i > 0\}$：正例数（`CountPositive`）。
+- $m = \lvert\{i : y_i > 0\}\rvert$：正例数（`CountPositive`）。
 - $n - m$：负例数。
 - 总样本对数 $P_{\text{total}} = \binom{n}{2} = \dfrac{n(n-1)}{2}$。
 
