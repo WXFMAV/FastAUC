@@ -9,6 +9,39 @@
 | [xauc_auc_preprocess.script](xauc_auc_preprocess.script) | Step 1 / Preprocess | 扫一遍原始数据，产出每个 Score / Label 的分位桶边界、Group 与名称的短整型 ID 映射，以及大组清单 |
 | [xauc_auc_process.script](xauc_auc_process.script) | Step 2 / Process | 读取 Step 1 的产物作为 RESOURCE，分布式 K×M 切分计算 AUC + XAUC，最终输出 `aggregate_xauc.ss` / `aggregate_xauc.tsv` |
 
+## 0. 为什么需要这条管线
+
+目标场景：**十亿~百亿样本 × 几百个 Score × 数个 Label × 几万个重叠的 Group 切片**（实际跑到 ~10¹⁰ 行、~200 个 score、~5 个 label、~10⁴ 个 group id，且同一样本同时属于多个 group）。对这个量级传统方法要么 OOM，要么几乎跑不出。
+
+记 $N$ = 总样本行数、$S$ = score 列数、$L$ = label 列数、$G$ = group id 总量、$\bar g$ = 单个样本平均命中的 group 数（overlap 倍数）、$M$ = `NumGroupShards`（默认 4）、$K = L_b = 1000$ 为 score / label 桶数。**单个平均 group 中的样本数 $\approx N \bar g / G$**。
+
+| 方法 | 描述 | 时间复杂度 | 热点 vertex 内存 | 在本量级下的下场 |
+|---|---|---|---|---|
+| **直接 pair 枚举 AUC/XAUC** | 两层循环枚举所有样本对 | $O(S L G \cdot (N\bar g/G)^2)$ | $O(N\bar g/G)$ | $N{=}10^{10}, G{=}10^4, \bar g{=}10$ 时单个组 $\sim 10^7$ 行 → $5{\times}10^{13}$ pair，**所有 $S{\cdot}L{\cdot}G \approx 10^7$ 个组加起来完全不可能** |
+| **全局排序 + rank-sum AUC** | 每个 `(g,s,l)` 全局排序 score 后累加正例 rank | $O(S L G \cdot (N\bar g/G) \log(N\bar g/G))$ | $O(N\bar g/G) \approx$ **几 GB 单 reducer** | $S L G \approx 10^7$ 个热点 reducer、每个~10⁷ 行：**单 vertex OOM + 调度拥塞，几乎跑不出** |
+| **先量化 score 再全局 sort** | score 压成 int bucket 后走 rank-sum | 同上 | 同上 | 量化只压缩传输，单点排序热点未解，OOM 风险依旧 |
+| **传统 XAUC：merge-sort 数逆序** | 全局 sort 后用 merge sort 数 inversions | $O(S L G \cdot (N\bar g/G) \log(N\bar g/G))$ | 同上 | 同 rank-sum，**上百个 score 乘上几万个 group 进一步放大问题** |
+| **本管线（分桶 + K×M 并行 reduce）** | 预处理算桶边界 → Processor 按 `(ScoreName, GroupShard)` fan-out → Phase-1 桶内 reduce → Phase-2 跨桶 merge | Phase-1：总 $O(N\bar g \log(N\bar g/(GMK)))$ 平均并行到 $\sim SKM$ 份；Phase-2：$O(S L G \cdot K L_b)$ 与 $N$ 无关 | $\sim N\bar g / (GMK)$ 行 + 一个 $L_b$ 直方图 | 无全局 sort、无单 reducer 热点 |
+
+### 内存 / 速度预估（与“全局 sort”基线对比）
+
+取 $N = 10^{10}, S = 200, L = 5, G = 10^4, \bar g = 10, M = 4, K = L_b = 1000$。
+
+| 指标 | 全局 sort 基线 | 本管线 | 提升 |
+|---|---|---|---|
+| 热点 reducer 状态 | $N\bar g / G \approx 10^7$ 行 ≈ **1–2 GB** | $N\bar g/(GMK) \approx 2.5{\times}10^3$ 行 ≈ **几十 KB** | **~10⁵× 内存** |
+| 热点 vertex 串行时间 | $\sim 10^7 \log 10^7 \approx 2.3{\times}10^8$ ops | $\sim 2.5{\times}10^3 \log \approx 3{\times}10^4$ ops | **~10× 单 vertex** |
+| 热点 vertex 数 | $S L G \approx 10^7$（全部大状态热点） | Phase-1 并行 $\approx S G M K = 8{\times}10^9$ 个 key，由 SCOPE 合并为几千 vertex | 热点 → 均匀平铺 |
+| 端到端 wall time | OOM 重跳；实测跑不出 | 单位小时级 | 从“跑不出” → “可重复调度” |
+| OOM 风险 | 高：单 reducer 状态 ≫ vertex 内存 | 极低：状态转为独立跨桶 shuffle | — |
+
+补充说明：
+- 本管线的 **AUC 与全局排序结果数值上完全一致**（桶边界严格升序保证跨桶不产生 score tie，average-rank 修正在桶内完成），不是近似。
+- **XAUC** 为桶网格近似，$K = L_b = 1000$ 时离散化误差 << 业务波动；二值 label 时 $L_b$ 自然退化为 2，结果精确。
+- **多 Score × 多 Label 几乎未增加单行重量**：传统方法需要对每个 `(score, label, group)` 重新走一轮排序；本管线的 Processor 一次 fan-out 同时展开所有 score / label / group，后面只 reduce 一轮。
+- **重叠 Group 机制不扎**：单样本附带的 $\bar g$ 个 group id 仅以 `GroupIdsCsv` 跳过 Phase-1 到 Phase-2 时才拆解，不需要 cross join。
+- **跨桶 shuffle 仅 $\sim K$ 行 × (BucketPos + LocalRankSumPos + LabelHist)**，与 $N$ 解耦。
+
 ## 1. 数据模型
 
 ### 输入 SStream
