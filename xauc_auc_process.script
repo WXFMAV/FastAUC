@@ -1,0 +1,777 @@
+// ============================================================================
+// analyse_01_quick_xauc_v3.script
+//
+// STEP 2 (v3) of the XAUC pipeline.  Run AFTER
+// analyse_01_quick_xauc_v2_boundaries.script.
+//
+// Compared with v2 this version adds bucket-based CONTINUOUS XAUC
+// (concordance / Somers-D style) alongside the exact binary AUC
+// produced by Mann-Whitney rank-sum.
+//
+// Knobs (read from RESOURCE, no manual setting):
+//   - Score bucket count per ScoreName == edges_bundle's "S" array length.
+//   - Label bucket count per LabelName == edges_bundle's "L" array length.
+//
+// Parameters:
+//   - NumGroupShards (default 4): groups hashed by  gid % M  to bound
+//     per-vertex memory and increase Phase-1 parallelism.
+//
+// Pipeline:
+//   PROCESS Raw USING ExplodeByScoreGroupShard
+//       -> rows fan out by (ScoreName, GroupShard) with precomputed
+//          ScoreBucket and per-label values bucketized as "lid:lb:lv".
+//   REDUCE Phase-1 BucketShardLocalReducer
+//       ON  Grouptime, ScoreShortId, ScoreBucket, GroupShard
+//       PRESORT ScoreValue ASC
+//       -> per (g, l) emits binary rank-sum stats + label-bucket
+//          histogram for this score bucket.
+//   REDUCE Phase-2 MergeScoreBucketsReducer
+//       ON  Grouptime, ScoreShortId, GroupShortId, LabelShortId
+//       PRESORT ScoreBucket ASC
+//       -> walks bucket rows; computes:
+//          Auc   : binary,    R = sum (LocalRankSumPos + prefix_n*BucketPos)
+//          XAUC  : continuous, pair counts (concord/discord/tied) over
+//                  the score-bucket x label-bucket grid.
+// ============================================================================
+
+#DECLARE Grouptime  string = "@@Grouptime@@" == "@@Group" + "time@@" ? "2026-05-09" : "@@Grouptime@@";
+#DECLARE InputPath  string = "@@InputPath@@"  == "@@Input"  + "Path@@"
+    ? "/YOUR_PATH/inputs/sample_score_label/" + @Grouptime + ".ss"
+    : "@@InputPath@@";
+#DECLARE OutputRoot string = "@@OutputRoot@@" == "@@Output" + "Root@@"
+    ? "/YOUR_PATH/outputs/aggregate_xauc/"
+    : "@@OutputRoot@@";
+#DECLARE SamplingRate double = "@@SamplingRate@@" == "@@Sampling" + "Rate@@" ? 1.0 : double.Parse("@@SamplingRate@@");
+#DECLARE StreamExpiry string = "@@StreamExpiry@@" == "@@Stream" + "Expiry@@" ? "60" : "@@StreamExpiry@@";
+#DECLARE InputEdgesPath string = "@@InputEdgesPath@@" == "@@Input" + "EdgesPath@@" ? @OutputRoot : "@@InputEdgesPath@@";
+#DECLARE InputEdgesBasename          string = "edges_bundle.tsv";
+#DECLARE InputGroupIdMappingBasename string = "group_id_mapping.tsv";
+#DECLARE InputNameIdMappingBasename  string = "name_id_mapping.tsv";
+#DECLARE NumGroupShards string = "@@NumGroupShards@@" == "@@Num" + "GroupShards@@" ? "4" : "@@NumGroupShards@@";
+
+RESOURCE @InputEdgesPath + @InputEdgesBasename;
+RESOURCE @InputEdgesPath + @InputGroupIdMappingBasename;
+RESOURCE @InputEdgesPath + @InputNameIdMappingBasename;
+
+// ----------------------------------------------------------------------------
+// A. Extract raw, optional hash sampling.
+// ----------------------------------------------------------------------------
+Raw = EXTRACT
+        Grouptime  : string,
+        SampleId   : string,
+        GroupMap   : MAP<string, string>,
+        ScoreMap   : MAP<string, double?>,
+        LabelMap   : MAP<string, double?>
+      FROM @InputPath
+      USING Extractors.SStream();
+
+Raw = SELECT *
+      FROM Raw
+      WHERE @SamplingRate >= 1.0
+         OR ((uint)(SampleId.GetHashCode())) % 1000000UL < (ulong)(@SamplingRate * 1000000.0);
+
+// ----------------------------------------------------------------------------
+// B. Explode: row -> (ScoreName, GroupShard) emissions.
+// ----------------------------------------------------------------------------
+Exploded = PROCESS Raw USING ExplodeByScoreGroupShard(
+               @InputEdgesBasename,
+               @InputGroupIdMappingBasename,
+               @InputNameIdMappingBasename,
+               @NumGroupShards)
+           PRODUCE
+             Grouptime    : string,
+             ScoreShortId : int,
+             ScoreBucket  : int,
+             GroupShard   : int,
+             ScoreValue   : double,
+             GroupIdsCsv  : string,
+             LabelEntries : string;   // "lid:lb:lv,..."
+
+// ----------------------------------------------------------------------------
+// C. Phase 1: per (Grouptime, ScoreShortId, ScoreBucket, GroupShard).
+// ----------------------------------------------------------------------------
+PartialPerBucket = REDUCE Exploded
+                   PRESORT ScoreValue ASC
+                   ON Grouptime, ScoreShortId, ScoreBucket, GroupShard
+                   USING BucketShardLocalReducer();
+
+// ----------------------------------------------------------------------------
+// D. Phase 2: merge bucket rows in ScoreBucket order; compute Auc + XAUC.
+// ----------------------------------------------------------------------------
+AucRawWithIds = REDUCE PartialPerBucket
+                PRESORT ScoreBucket ASC
+                ON Grouptime, ScoreShortId, GroupShortId, LabelShortId
+                USING MergeScoreBucketsReducer();
+
+// ----------------------------------------------------------------------------
+// E. Id mapping tables and final readable output.
+// ----------------------------------------------------------------------------
+GroupIdMappingRaw = EXTRACT
+    GroupType : string, GroupName : string, GroupId : string, GroupShortId : int
+FROM @InputEdgesPath + @InputGroupIdMappingBasename
+USING Extractors.Text(delimiter : '\t', silent : true);
+
+NameIdMappingRaw = EXTRACT
+    Kind : string, Name : string, ShortId : int
+FROM @InputEdgesPath + @InputNameIdMappingBasename
+USING Extractors.Text(delimiter : '\t', silent : true);
+
+ScoreIdMappingTable = SELECT Name AS ScoreName, ShortId AS ScoreShortId
+                      FROM NameIdMappingRaw WHERE Kind == "S";
+LabelIdMappingTable = SELECT Name AS LabelName, ShortId AS LabelShortId
+                      FROM NameIdMappingRaw WHERE Kind == "L";
+
+Final = SELECT
+    f.Grouptime,
+    "" AS SampleId,
+    g.GroupType,
+    g.GroupName,
+    g.GroupId,
+    s.ScoreName,
+    l.LabelName,
+    f.SumScore,
+    f.AvgScore,
+    f.MinScore,
+    f.MaxScore,
+    0.0 AS VarScore,
+    0.0 AS P05Score,
+    0.0 AS P50Score,
+    0.0 AS P95Score,
+    f.SumLabel,
+    f.AvgLabel,
+    f.MinLabel,
+    f.MaxLabel,
+    0.0 AS P05Label,
+    0.0 AS P50Label,
+    0.0 AS P95Label,
+    f.CountSample,
+    f.CountPositive,
+    f.Auc,
+    f.XAUC,
+    f.ConcordantPairs,
+    f.DiscordantPairs,
+    f.TiedScorePairs,
+    f.TiedLabelPairs,
+    f.TiedBothPairs
+FROM AucRawWithIds AS f
+INNER JOIN GroupIdMappingRaw  AS g ON f.GroupShortId == g.GroupShortId
+INNER JOIN ScoreIdMappingTable AS s ON f.ScoreShortId == s.ScoreShortId
+INNER JOIN LabelIdMappingTable AS l ON f.LabelShortId == l.LabelShortId;
+
+OUTPUT Final
+TO SSTREAM @OutputRoot + "aggregate_xauc.ss"
+WITH STREAMEXPIRY @StreamExpiry;
+OUTPUT Final
+TO @OutputRoot + "aggregate_xauc.tsv"
+USING Outputters.Text(delimiter : '\t', outputHeader : true);
+
+
+#CS
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using ScopeRuntime;
+
+// ---------------------------------------------------------------------------
+// Shared loader for edges_bundle.tsv + name/group id mappings.
+// ---------------------------------------------------------------------------
+internal static class BundleLoader
+{
+    // ScoreName / LabelName -> sorted edge array.
+    public static void LoadEdges(string path, Dictionary<string, double[]> scoreEdges,
+                                              Dictionary<string, double[]> labelEdges)
+    {
+        using (var sr = new StreamReader(path))
+        {
+            string line;
+            while ((line = sr.ReadLine()) != null)
+            {
+                if (line.Length == 0) continue;
+                var parts = line.Split('\t');
+                if (parts.Length < 3) continue;
+                var edges = ParseDoubleCsv(parts[2]);
+                Array.Sort(edges);
+                if (parts[0] == "S" && scoreEdges != null) scoreEdges[parts[1]] = edges;
+                else if (parts[0] == "L" && labelEdges != null) labelEdges[parts[1]] = edges;
+            }
+        }
+    }
+
+    public static void LoadNameIdMap(string path, Dictionary<string, int> scores,
+                                                  Dictionary<string, int> labels,
+                                                  Dictionary<int, string> labelById)
+    {
+        using (var sr = new StreamReader(path))
+        {
+            string line;
+            while ((line = sr.ReadLine()) != null)
+            {
+                if (line.Length == 0) continue;
+                var parts = line.Split('\t');
+                if (parts.Length < 3) continue;
+                int id = int.Parse(parts[2], CultureInfo.InvariantCulture);
+                if (parts[0] == "S" && scores != null) scores[parts[1]] = id;
+                else if (parts[0] == "L")
+                {
+                    if (labels != null) labels[parts[1]] = id;
+                    if (labelById != null) labelById[id] = parts[1];
+                }
+            }
+        }
+    }
+
+    public static void LoadGroupIdMap(string path, Dictionary<string, int> groups)
+    {
+        using (var sr = new StreamReader(path))
+        {
+            string line;
+            while ((line = sr.ReadLine()) != null)
+            {
+                if (line.Length == 0) continue;
+                var parts = line.Split('\t');
+                if (parts.Length < 4) continue;
+                groups[parts[2]] = int.Parse(parts[3], CultureInfo.InvariantCulture);
+            }
+        }
+    }
+
+    public static double[] ParseDoubleCsv(string csv)
+    {
+        if (string.IsNullOrEmpty(csv)) return new double[0];
+        var parts = csv.Split(',');
+        var arr = new double[parts.Length];
+        for (int i = 0; i < parts.Length; i++)
+            arr[i] = double.Parse(parts[i], NumberStyles.Float, CultureInfo.InvariantCulture);
+        return arr;
+    }
+
+    // Bucket index in [0, edges.Length-1].
+    // edges[] holds the LOWER edge of each bucket in ascending order, so
+    // bucket k spans [edges[k], edges[k+1]). The bucket for value v is the
+    // largest k with edges[k] <= v. That equals (UpperBound(v) - 1), clamped
+    // into the valid range. v < edges[0] falls back to bucket 0.
+    public static int BucketIndex(double[] edges, double value)
+    {
+        if (edges == null || edges.Length == 0) return 0;
+        int lo = 0, hi = edges.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (edges[mid] <= value) lo = mid + 1;
+            else hi = mid;
+        }
+        int b = lo - 1;
+        if (b < 0) b = 0;
+        if (b >= edges.Length) b = edges.Length - 1;
+        return b;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Processor: ExplodeByScoreGroupShard
+//   args[0]=edgesFile, args[1]=groupIdMap, args[2]=nameIdMap, args[3]=M.
+// ---------------------------------------------------------------------------
+public class ExplodeByScoreGroupShard : Processor
+{
+    private Dictionary<string, double[]> _scoreEdges;
+    private Dictionary<string, double[]> _labelEdges;
+    private Dictionary<string, int> _scoreNameToShortId;
+    private Dictionary<string, int> _labelNameToShortId;
+    private Dictionary<string, int> _groupIdToShortId;
+    private int _numGroupShards;
+    private bool _initialized;
+
+    public override Schema Produces(string[] requestedColumns, string[] args, Schema input)
+    {
+        return new Schema(
+            "Grouptime:string, ScoreShortId:int, ScoreBucket:int, GroupShard:int, " +
+            "ScoreValue:double, GroupIdsCsv:string, LabelEntries:string");
+    }
+
+    private void EnsureInit(string[] args)
+    {
+        if (_initialized) return;
+        _numGroupShards = int.Parse(args[3], CultureInfo.InvariantCulture);
+        if (_numGroupShards <= 0) _numGroupShards = 1;
+
+        _scoreEdges = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        _labelEdges = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        _scoreNameToShortId = new Dictionary<string, int>(StringComparer.Ordinal);
+        _labelNameToShortId = new Dictionary<string, int>(StringComparer.Ordinal);
+        _groupIdToShortId   = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        BundleLoader.LoadEdges(args[0], _scoreEdges, _labelEdges);
+        BundleLoader.LoadNameIdMap(args[2], _scoreNameToShortId, _labelNameToShortId, null);
+        BundleLoader.LoadGroupIdMap(args[1], _groupIdToShortId);
+        _initialized = true;
+    }
+
+    public override IEnumerable<Row> Process(RowSet input, Row output, string[] args)
+    {
+        EnsureInit(args);
+
+        var shards = new List<int>[_numGroupShards];
+        for (int i = 0; i < _numGroupShards; i++) shards[i] = new List<int>(8);
+        var lbSb = new StringBuilder(128);
+        var gsSb = new StringBuilder(128);
+
+        foreach (Row row in input.Rows)
+        {
+            var groupMap = row["GroupMap"].Value as ScopeMap<string, string>;
+            var scoreMap = row["ScoreMap"].Value as ScopeMap<string, double?>;
+            var labelMap = row["LabelMap"].Value as ScopeMap<string, double?>;
+            if (groupMap == null || groupMap.Count == 0) continue;
+            if (scoreMap == null || scoreMap.Count == 0) continue;
+            if (labelMap == null || labelMap.Count == 0) continue;
+            string grouptime = row["Grouptime"].String;
+
+            // Bucket groups by shard.
+            for (int i = 0; i < _numGroupShards; i++) shards[i].Clear();
+            foreach (var kv in groupMap)
+            {
+                int sid;
+                if (string.IsNullOrEmpty(kv.Value)) continue;
+                if (!_groupIdToShortId.TryGetValue(kv.Value, out sid)) continue;
+                shards[(int)((uint)sid % (uint)_numGroupShards)].Add(sid);
+            }
+
+            // Build LabelEntries: "lid:lb:lv,...".
+            lbSb.Length = 0;
+            bool firstL = true;
+            foreach (var kv in labelMap)
+            {
+                if (!kv.Value.HasValue) continue;
+                int lid;
+                if (!_labelNameToShortId.TryGetValue(kv.Key, out lid)) continue;
+                double[] ledges;
+                if (!_labelEdges.TryGetValue(kv.Key, out ledges)) continue;
+                double lv = kv.Value.Value;
+                int lb = BundleLoader.BucketIndex(ledges, lv);
+                if (ledges.Length > 0 && lb >= ledges.Length) lb = ledges.Length - 1;
+                if (lb < 0) lb = 0;
+                if (!firstL) lbSb.Append(',');
+                lbSb.Append(lid); lbSb.Append(':');
+                lbSb.Append(lb);  lbSb.Append(':');
+                lbSb.Append(lv.ToString("R", CultureInfo.InvariantCulture));
+                firstL = false;
+            }
+            if (firstL) continue;
+            string labelEntries = lbSb.ToString();
+
+            // Per ScoreName -> ScoreBucket; emit per non-empty shard.
+            foreach (var kv in scoreMap)
+            {
+                if (!kv.Value.HasValue) continue;
+                int sId;
+                if (!_scoreNameToShortId.TryGetValue(kv.Key, out sId)) continue;
+                double[] sedges;
+                if (!_scoreEdges.TryGetValue(kv.Key, out sedges)) continue;
+                double sv = kv.Value.Value;
+                int sb = BundleLoader.BucketIndex(sedges, sv);
+                if (sedges.Length > 0 && sb >= sedges.Length) sb = sedges.Length - 1;
+                if (sb < 0) sb = 0;
+
+                for (int sh = 0; sh < _numGroupShards; sh++)
+                {
+                    var list = shards[sh];
+                    if (list.Count == 0) continue;
+                    gsSb.Length = 0;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        if (i > 0) gsSb.Append(',');
+                        gsSb.Append(list[i]);
+                    }
+                    output["Grouptime"].Set(grouptime);
+                    output["ScoreShortId"].Set(sId);
+                    output["ScoreBucket"].Set(sb);
+                    output["GroupShard"].Set(sh);
+                    output["ScoreValue"].Set(sv);
+                    output["GroupIdsCsv"].Set(gsSb.ToString());
+                    output["LabelEntries"].Set(labelEntries);
+                    yield return output;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reducer: BucketShardLocalReducer
+//   Partition: (Grouptime, ScoreShortId, ScoreBucket, GroupShard).
+//   PRESORT ScoreValue ASC.  Per (g, l):
+//     * binary rank-sum (average-rank tie correction);
+//     * label-bucket histogram for this score bucket (lb -> count).
+// ---------------------------------------------------------------------------
+public class BucketShardLocalReducer : Reducer
+{
+    public override Schema Produces(string[] requestedColumns, string[] args, Schema input)
+    {
+        return new Schema(
+            "Grouptime:string, ScoreShortId:int, ScoreBucket:int, " +
+            "GroupShortId:int, LabelShortId:int, " +
+            "BucketTotal:long, BucketPos:long, LocalRankSumPos:double, " +
+            "LabelHistCsv:string, " +
+            "SumScore:double, MinScore:double, MaxScore:double, " +
+            "SumLabel:double, MinLabel:double, MaxLabel:double");
+    }
+
+    private sealed class State
+    {
+        // Rank-sum (binary).
+        public long   Total, Pos;
+        public double RankSumPos;
+        public double TieScore;
+        public bool   HasTie;
+        public long   TieCount, TiePosCount;
+
+        // Label-bucket histogram.
+        public Dictionary<int, long> LabelHist = new Dictionary<int, long>(4);
+
+        // Score / label stats.
+        public double SumScore, SumLabel;
+        public double MinScore = double.MaxValue, MaxScore = double.MinValue;
+        public double MinLabel = double.MaxValue, MaxLabel = double.MinValue;
+
+        public void FlushTie()
+        {
+            if (!HasTie) return;
+            double avgRank = (double)Total + (TieCount + 1) / 2.0;
+            RankSumPos += TiePosCount * avgRank;
+            Total += TieCount; Pos += TiePosCount;
+            HasTie = false; TieCount = 0; TiePosCount = 0;
+        }
+    }
+
+    public override IEnumerable<Row> Reduce(RowSet input, Row output, string[] args)
+    {
+        string grouptime = null;
+        int scoreShortId = 0, scoreBucket = 0;
+        var entries = new Dictionary<long, State>(1024);
+
+        var gids = new List<int>(16);
+        var lids = new List<int>(8);
+        var lbs  = new List<int>(8);
+        var lvs  = new List<double>(8);
+
+        bool first = true;
+        foreach (Row row in input.Rows)
+        {
+            if (first)
+            {
+                grouptime    = row["Grouptime"].String;
+                scoreShortId = row["ScoreShortId"].Integer;
+                scoreBucket  = row["ScoreBucket"].Integer;
+                first = false;
+            }
+            double sv = row["ScoreValue"].Double;
+            ParseIntCsv(row["GroupIdsCsv"].String, gids);
+            ParseLabelEntries(row["LabelEntries"].String, lids, lbs, lvs);
+
+            for (int gi = 0; gi < gids.Count; gi++)
+            {
+                int gid = gids[gi];
+                for (int li = 0; li < lids.Count; li++)
+                {
+                    int    lid = lids[li];
+                    int    lb  = lbs[li];
+                    double lv  = lvs[li];
+                    long key = ((long)(uint)gid << 32) | (uint)lid;
+                    State e;
+                    if (!entries.TryGetValue(key, out e))
+                    {
+                        e = new State();
+                        e.TieScore = sv; e.HasTie = true;
+                        entries[key] = e;
+                    }
+                    else if (!e.HasTie)
+                    {
+                        e.TieScore = sv; e.HasTie = true;
+                    }
+                    else if (e.TieScore != sv)
+                    {
+                        e.FlushTie();
+                        e.TieScore = sv; e.HasTie = true;
+                    }
+                    e.TieCount++;
+                    if (lv > 0.0) e.TiePosCount++;
+
+                    long c;
+                    e.LabelHist.TryGetValue(lb, out c);
+                    e.LabelHist[lb] = c + 1;
+
+                    e.SumScore += sv;
+                    if (sv < e.MinScore) e.MinScore = sv;
+                    if (sv > e.MaxScore) e.MaxScore = sv;
+                    e.SumLabel += lv;
+                    if (lv < e.MinLabel) e.MinLabel = lv;
+                    if (lv > e.MaxLabel) e.MaxLabel = lv;
+                }
+            }
+        }
+
+        if (first) yield break;
+
+        var histSb = new StringBuilder(64);
+        foreach (var kv in entries)
+        {
+            var e = kv.Value;
+            e.FlushTie();
+            int gid = (int)(kv.Key >> 32);
+            int lid = (int)(kv.Key & 0xFFFFFFFFL);
+
+            histSb.Length = 0;
+            bool first2 = true;
+            foreach (var hk in e.LabelHist)
+            {
+                if (!first2) histSb.Append(',');
+                histSb.Append(hk.Key); histSb.Append(':'); histSb.Append(hk.Value);
+                first2 = false;
+            }
+
+            output["Grouptime"].Set(grouptime);
+            output["ScoreShortId"].Set(scoreShortId);
+            output["ScoreBucket"].Set(scoreBucket);
+            output["GroupShortId"].Set(gid);
+            output["LabelShortId"].Set(lid);
+            output["BucketTotal"].Set(e.Total);
+            output["BucketPos"].Set(e.Pos);
+            output["LocalRankSumPos"].Set(e.RankSumPos);
+            output["LabelHistCsv"].Set(histSb.ToString());
+            output["SumScore"].Set(e.SumScore);
+            output["MinScore"].Set(e.Total > 0 ? e.MinScore : 0.0);
+            output["MaxScore"].Set(e.Total > 0 ? e.MaxScore : 0.0);
+            output["SumLabel"].Set(e.SumLabel);
+            output["MinLabel"].Set(e.Total > 0 ? e.MinLabel : 0.0);
+            output["MaxLabel"].Set(e.Total > 0 ? e.MaxLabel : 0.0);
+            yield return output;
+        }
+    }
+
+    private static void ParseIntCsv(string s, List<int> outList)
+    {
+        outList.Clear();
+        if (string.IsNullOrEmpty(s)) return;
+        int n = s.Length, start = 0;
+        for (int i = 0; i <= n; i++)
+        {
+            if (i == n || s[i] == ',')
+            {
+                if (i > start)
+                    outList.Add(int.Parse(s.Substring(start, i - start), CultureInfo.InvariantCulture));
+                start = i + 1;
+            }
+        }
+    }
+
+    // "lid:lb:lv,..."
+    private static void ParseLabelEntries(string s, List<int> ids, List<int> bks, List<double> vals)
+    {
+        ids.Clear(); bks.Clear(); vals.Clear();
+        if (string.IsNullOrEmpty(s)) return;
+        int n = s.Length, start = 0;
+        for (int i = 0; i <= n; i++)
+        {
+            if (i == n || s[i] == ',')
+            {
+                if (i > start)
+                {
+                    int c1 = s.IndexOf(':', start, i - start);
+                    int c2 = (c1 > 0) ? s.IndexOf(':', c1 + 1, i - c1 - 1) : -1;
+                    if (c1 > start && c2 > c1 && c2 < i)
+                    {
+                        ids.Add(int.Parse(s.Substring(start, c1 - start), CultureInfo.InvariantCulture));
+                        bks.Add(int.Parse(s.Substring(c1 + 1, c2 - c1 - 1), CultureInfo.InvariantCulture));
+                        vals.Add(double.Parse(s.Substring(c2 + 1, i - c2 - 1), NumberStyles.Float, CultureInfo.InvariantCulture));
+                    }
+                }
+                start = i + 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reducer: MergeScoreBucketsReducer
+//   Partition: (Grouptime, ScoreShortId, GroupShortId, LabelShortId).
+//   PRESORT ScoreBucket ASC.  Computes:
+//     Auc  via Mann-Whitney U on binary positives.
+//     XAUC via pair counts over (scoreBucket x labelBucket) grid:
+//       For each new row's label histogram h vs running R (earlier rows):
+//         concord  += sum_{l1<l2} R[l1] * h[l2]
+//         discord  += sum_{l1>l2} R[l1] * h[l2]
+//         tiedLabel+= sum_l      R[l]   * h[l]
+//       Within-row (same score bucket) pairs:
+//         tiedScore+= C(rowTotal,2) - sum_l C(h[l],2)
+//         tiedBoth += sum_l C(h[l],2)
+//       XAUC = (concord + 0.5*tiedScore) / (concord + discord + tiedScore)
+// ---------------------------------------------------------------------------
+public class MergeScoreBucketsReducer : Reducer
+{
+    public override Schema Produces(string[] requestedColumns, string[] args, Schema input)
+    {
+        return new Schema(
+            "Grouptime:string, ScoreShortId:int, GroupShortId:int, LabelShortId:int, " +
+            "CountSample:long, CountPositive:long, " +
+            "SumScore:double, AvgScore:double, MinScore:double, MaxScore:double, " +
+            "SumLabel:double, AvgLabel:double, MinLabel:double, MaxLabel:double, " +
+            "ConcordantPairs:double, DiscordantPairs:double, " +
+            "TiedScorePairs:double, TiedLabelPairs:double, TiedBothPairs:double, " +
+            "Auc:double, XAUC:double");
+    }
+
+    public override IEnumerable<Row> Reduce(RowSet input, Row output, string[] args)
+    {
+        string grouptime = null;
+        int scoreShortId = 0, groupShortId = 0, labelShortId = 0;
+
+        long   totalN = 0, totalPos = 0;
+        double R = 0.0;
+        double sumScore = 0.0, sumLabel = 0.0;
+        double minScore = double.MaxValue, maxScore = double.MinValue;
+        double minLabel = double.MaxValue, maxLabel = double.MinValue;
+
+        // Continuous XAUC accumulators.
+        var running = new Dictionary<int, long>(8);  // labelBucket -> count (across earlier score buckets)
+        double concord = 0.0, discord = 0.0, tiedScore = 0.0, tiedLabel = 0.0, tiedBoth = 0.0;
+
+        var rowHist = new List<KeyValuePair<int, long>>(8);
+
+        bool first = true;
+        foreach (Row row in input.Rows)
+        {
+            if (first)
+            {
+                grouptime    = row["Grouptime"].String;
+                scoreShortId = row["ScoreShortId"].Integer;
+                groupShortId = row["GroupShortId"].Integer;
+                labelShortId = row["LabelShortId"].Integer;
+                first = false;
+            }
+
+            long   bTotal = row["BucketTotal"].Long;
+            long   bPos   = row["BucketPos"].Long;
+            double bRsP   = row["LocalRankSumPos"].Double;
+
+            // Binary rank-sum accumulation.
+            R       += bRsP + (double)totalN * (double)bPos;
+            totalN  += bTotal;
+            totalPos += bPos;
+
+            // Parse this row's label histogram.
+            ParseHist(row["LabelHistCsv"].String, rowHist);
+            long rowTotal = 0;
+            double sumCC = 0.0;
+            for (int i = 0; i < rowHist.Count; i++)
+            {
+                long c = rowHist[i].Value;
+                rowTotal += c;
+                sumCC    += (double)c * (c - 1) / 2.0;
+            }
+            // Within-row pair classification.
+            tiedBoth  += sumCC;
+            tiedScore += (double)rowTotal * (rowTotal - 1) / 2.0 - sumCC;
+
+            // Cross-bucket pairs: running (earlier) x rowHist (current).
+            for (int i = 0; i < rowHist.Count; i++)
+            {
+                int  lb = rowHist[i].Key;
+                long c  = rowHist[i].Value;
+                foreach (var kv in running)
+                {
+                    double prod = (double)kv.Value * c;
+                    if      (kv.Key < lb) concord  += prod;
+                    else if (kv.Key > lb) discord  += prod;
+                    else                  tiedLabel += prod;
+                }
+            }
+            // Merge.
+            for (int i = 0; i < rowHist.Count; i++)
+            {
+                long c;
+                running.TryGetValue(rowHist[i].Key, out c);
+                running[rowHist[i].Key] = c + rowHist[i].Value;
+            }
+
+            // Stats.
+            sumScore += row["SumScore"].Double;
+            sumLabel += row["SumLabel"].Double;
+            if (bTotal > 0)
+            {
+                double ms = row["MinScore"].Double, xs = row["MaxScore"].Double;
+                double ml = row["MinLabel"].Double, xl = row["MaxLabel"].Double;
+                if (ms < minScore) minScore = ms;
+                if (xs > maxScore) maxScore = xs;
+                if (ml < minLabel) minLabel = ml;
+                if (xl > maxLabel) maxLabel = xl;
+            }
+        }
+
+        if (first) yield break;
+
+        double m    = totalPos;
+        double nNeg = totalN - totalPos;
+        double U    = R - m * (m + 1.0) / 2.0;
+        double auc  = (m > 0 && nNeg > 0) ? U / (m * nNeg) : 0.5;
+
+        double rankable = concord + discord + tiedScore;
+        double xauc     = rankable > 0 ? (concord + 0.5 * tiedScore) / rankable : 0.5;
+
+        double avgScore = totalN > 0 ? sumScore / totalN : 0.0;
+        double avgLabel = totalN > 0 ? sumLabel / totalN : 0.0;
+        if (totalN == 0)
+        {
+            minScore = 0.0; maxScore = 0.0;
+            minLabel = 0.0; maxLabel = 0.0;
+        }
+
+        output["Grouptime"].Set(grouptime);
+        output["ScoreShortId"].Set(scoreShortId);
+        output["GroupShortId"].Set(groupShortId);
+        output["LabelShortId"].Set(labelShortId);
+        output["CountSample"].Set(totalN);
+        output["CountPositive"].Set(totalPos);
+        output["SumScore"].Set(sumScore);
+        output["AvgScore"].Set(avgScore);
+        output["MinScore"].Set(minScore);
+        output["MaxScore"].Set(maxScore);
+        output["SumLabel"].Set(sumLabel);
+        output["AvgLabel"].Set(avgLabel);
+        output["MinLabel"].Set(minLabel);
+        output["MaxLabel"].Set(maxLabel);
+        output["ConcordantPairs"].Set(concord);
+        output["DiscordantPairs"].Set(discord);
+        output["TiedScorePairs"].Set(tiedScore);
+        output["TiedLabelPairs"].Set(tiedLabel);
+        output["TiedBothPairs"].Set(tiedBoth);
+        output["Auc"].Set(auc);
+        output["XAUC"].Set(xauc);
+        yield return output;
+    }
+
+    private static void ParseHist(string s, List<KeyValuePair<int, long>> outList)
+    {
+        outList.Clear();
+        if (string.IsNullOrEmpty(s)) return;
+        int n = s.Length, start = 0;
+        for (int i = 0; i <= n; i++)
+        {
+            if (i == n || s[i] == ',')
+            {
+                if (i > start)
+                {
+                    int c = s.IndexOf(':', start, i - start);
+                    if (c > start && c < i)
+                    {
+                        int  k = int.Parse(s.Substring(start, c - start), CultureInfo.InvariantCulture);
+                        long v = long.Parse(s.Substring(c + 1, i - c - 1), CultureInfo.InvariantCulture);
+                        outList.Add(new KeyValuePair<int, long>(k, v));
+                    }
+                }
+                start = i + 1;
+            }
+        }
+    }
+}
+#ENDCS
