@@ -1,52 +1,41 @@
 // ============================================================================
-// xauc_auc_distribution_v4.script
+// xauc_auc_distribution_v5.script
 //
-// STEP 2 (v4) of the XAUC pipeline.  Supersedes xauc_auc_process.script as a
-// SUPERSET: produces the SAME aggregate_xauc.{ss,tsv} output (AUC + XAUC +
-// all rank-sum / pair-count fields) AND, at zero extra compute cost, a new
-// per-(Group x Score x ScoreBucket x Label) distribution table
-// group_distribution.{ss,tsv}.
+// STEP 2 (v5) of the XAUC pipeline.  Functionally identical to v4 (produces
+// aggregate_xauc.{ss,tsv} AND group_distribution.{ss,tsv}) but redesigned for
+// throughput on a large fan-out.
 //
-// WHY ZERO EXTRA COST
-// -------------------
-// The v3 Phase-1 reducer BucketShardLocalReducer ALREADY emits, per
-// (Grouptime, ScoreShortId, ScoreBucket, GroupShortId, LabelShortId):
-//     BucketTotal, BucketPos, LocalRankSumPos, LabelHistCsv,
-//     SumScore, MinScore, MaxScore, SumLabel, MinLabel, MaxLabel
-// v3 then drops everything except the rank-sum / hist columns when it
-// merges across score buckets in Phase-2. v4 simply ALSO routes the same
-// PartialPerBucket rowset to a separate output stream after attaching
-// human-readable names and Score bucket edges. AUC/XAUC computation is
-// untouched.
+// PERF DIFFERENCE vs v4
+// ---------------------
+// v4 passes raw ScopeMap<string,...> (GroupMap, LabelMap) through the shuffle
+// for EVERY (input row x ScoreName x GroupShard) emission.  Each shuffled
+// row carries the FULL GroupMap (G entries) and FULL LabelMap (L entries)
+// serialized, and the reducer re-parses them and shard-filters on each row.
+// At 10^10 input rows x ~S scores x M shards this dominates CPU.
 //
-// PIPELINE
-// --------
-//   PROCESS Raw USING ExplodeByScoreGroupShard
-//   REDUCE Phase-1 BucketShardLocalReducer  -- (g, sBucket, gShard)
+// v5 moves all per-row work back into the processor (like v3-original) but
+// instead of CSV strings the wire format is two compact byte[] columns:
+//     GidsBin   -- packed int32[] of GroupShortIds belonging to THIS shard
+//     LabelsBin -- packed (int32 lid, int32 lb, double lv) tuples (16B each)
+// Pre-resolved ONCE per input row, then sliced per shard.  Per emission
+// payload ~ (G/M)*4 + L*16 bytes, no string/MAP ser-des.  Reducer hot path
+// is a tight byte[] decode + accumulate loop.
+//
+// PIPELINE (identical shape to v4)
+// --------------------------------
+//   PROCESS Raw USING ExplodeByScoreGroupShard  (now pre-resolves & packs)
+//   REDUCE  Phase-1 BucketShardLocalReducer     (now decodes byte[])
 //        +-- PartialPerBucket  ----> [BRANCH A] Phase-2 -> aggregate_xauc.{ss,tsv}
-//        |                                                (AUC, XAUC, ...)
-//        +--                       [BRANCH B] JOIN id maps + boundaries.tsv
+//        +--                       [BRANCH B] JOIN id maps + edge bundle
 //                                              -> group_distribution.{ss,tsv}
-//                                                (per-bucket distribution)
-//
-// OUTPUTS
-// -------
-//   aggregate_xauc.{ss,tsv}     -- identical schema to v3 process.
-//   group_distribution.{ss,tsv} -- one row per
-//                                  (Grouptime, GroupShortId, ScoreShortId,
-//                                   ScoreBucket, LabelShortId), with
-//                                  GroupType/GroupName/GroupId/ScoreName/
-//                                  LabelName resolved, plus
-//                                  ScoreLowerEdge/ScoreUpperEdge from
-//                                  boundaries.tsv.
 // ============================================================================
 
 #DECLARE Grouptime  string = "@@Grouptime@@" == "@@Group" + "time@@" ? "2026-05-09" : "@@Grouptime@@";
 #DECLARE InputPath  string = "@@InputPath@@"  == "@@Input"  + "Path@@"
-    ? "/YOUR_PATH/inputs/sample_score_label/" + @Grouptime + ".ss"
+    ? "/YOUR_PATHscope/inputs/sample_score_label/" + @Grouptime + ".ss"
     : "@@InputPath@@";
 #DECLARE OutputRoot string = "@@OutputRoot@@" == "@@Output" + "Root@@"
-    ? "/YOUR_PATH/outputs/aggregate_xauc/"
+    ? "/YOUR_PATHscope/outputs/aggregate_xauc/"
     : "@@OutputRoot@@";
 #DECLARE SamplingRate double = "@@SamplingRate@@" == "@@Sampling" + "Rate@@" ? 1.0 : double.Parse("@@SamplingRate@@");
 #DECLARE StreamExpiry string = "@@StreamExpiry@@" == "@@Stream" + "Expiry@@" ? "60" : "@@StreamExpiry@@";
@@ -79,11 +68,13 @@ Raw = SELECT *
          OR ((uint)(SampleId.GetHashCode())) % 1000000UL < (ulong)(@SamplingRate * 1000000.0);
 
 // ----------------------------------------------------------------------------
-// B. Explode: row -> (ScoreName, GroupShard) emissions.
+// B. Explode: row -> per (ScoreName, GroupShard) emissions, payload = packed
+//    byte[] arrays of pre-resolved gids (shard subset) and label tuples.
 // ----------------------------------------------------------------------------
 Exploded = PROCESS Raw USING ExplodeByScoreGroupShard(
                @InputEdgesBasename,
                @InputNameIdMappingBasename,
+               @InputGroupIdMappingBasename,
                @NumGroupShards)
            PRODUCE
              Grouptime    : string,
@@ -91,22 +82,18 @@ Exploded = PROCESS Raw USING ExplodeByScoreGroupShard(
              ScoreBucket  : int,
              GroupShard   : int,
              ScoreValue   : double,
-             GroupMap     : MAP<string,string>,
-             LabelMap     : MAP<string,double?>;
+             GidsBin      : byte[],
+             LabelsBin    : byte[];
 
 // ----------------------------------------------------------------------------
-// C. Phase 1 (UNCHANGED FROM v3): per (Grouptime, ScoreShortId, ScoreBucket,
-//    GroupShard). PartialPerBucket is the shared rowset feeding both AUC
-//    Phase-2 (branch A) and distribution (branch B).
+// C. Phase 1: per (Grouptime, ScoreShortId, ScoreBucket, GroupShard).
+//    Decodes byte[] payloads. No dict lookups, no CSV parse, no shard filter
+//    on hot path -- all already done in processor.
 // ----------------------------------------------------------------------------
 PartialPerBucket = REDUCE Exploded
                    PRESORT ScoreValue ASC
                    ON Grouptime, ScoreShortId, ScoreBucket, GroupShard
-                   USING BucketShardLocalReducer(
-                             @InputGroupIdMappingBasename,
-                             @InputEdgesBasename,
-                             @InputNameIdMappingBasename,
-                             @NumGroupShards);
+                   USING BucketShardLocalReducer();
 
 // ----------------------------------------------------------------------------
 // D. Id mapping tables shared by both branches.
@@ -126,9 +113,6 @@ ScoreIdMappingTable = SELECT Name AS ScoreName, ShortId AS ScoreShortId
 LabelIdMappingTable = SELECT Name AS LabelName, ShortId AS LabelShortId
                       FROM NameIdMappingRaw WHERE Kind == "L";
 
-// Score bucket edges table: one row per (ScoreName, ScoreBucket) -> [Lower, Upper).
-// Derived from edges_bundle.tsv by exploding the sorted edge CSV. Tiny rowset
-// (S * ~1000 rows) -- joins broadcast-cheap.
 EdgesBundleRaw = EXTRACT
     Kind : string, Name : string, EdgesCsv : string
 FROM @InputEdgesPath + @InputEdgesBasename
@@ -145,7 +129,7 @@ ScoreEdgesTable = PROCESS ScoreEdgesRaw USING ExplodeScoreEdges
                     ScoreUpperEdge : double;
 
 // ============================================================================
-// BRANCH A: Phase 2 -> aggregate_xauc.{ss,tsv}    (IDENTICAL TO v3)
+// BRANCH A: Phase 2 -> aggregate_xauc.{ss,tsv}
 // ============================================================================
 AucRawWithIds = REDUCE PartialPerBucket
                 PRESORT ScoreBucket ASC
@@ -198,13 +182,6 @@ USING Outputters.Text(delimiter : '\t', outputHeader : true);
 
 // ============================================================================
 // BRANCH B: per-bucket distribution -> group_distribution.{ss,tsv}
-//   PartialPerBucket already carries everything we need:
-//     BucketTotal -> CountSample
-//     SumScore / MinScore / MaxScore
-//     SumLabel / MinLabel / MaxLabel
-//     ScoreLowerEdge / ScoreUpperEdge  (attached by BucketShardLocalReducer
-//                                       via RESOURCE edges_bundle.tsv)
-//   Just join with id maps to attach human-readable names.
 // ============================================================================
 FinalDist = SELECT
     p.Grouptime,
@@ -248,8 +225,7 @@ using System.Text;
 using ScopeRuntime;
 
 // ---------------------------------------------------------------------------
-// Shared loader for edges_bundle.tsv + name/group id mappings.
-// (Identical to v3 BundleLoader; duplicated so this script is self-contained.)
+// Shared loader (identical to v3/v4 BundleLoader).
 // ---------------------------------------------------------------------------
 internal static class BundleLoader
 {
@@ -320,7 +296,6 @@ internal static class BundleLoader
         return arr;
     }
 
-    // Bucket index in [0, edges.Length-1]; bucket k spans [edges[k], edges[k+1]).
     public static int BucketIndex(double[] edges, double value)
     {
         if (edges == null || edges.Length == 0) return 0;
@@ -339,39 +314,120 @@ internal static class BundleLoader
 }
 
 // ---------------------------------------------------------------------------
-// Processor: ExplodeByScoreGroupShard (UNCHANGED FROM v3)
+// Binary packing helpers for the shuffle payload.
+//   GidsBin   = int32[] (little-endian), 4 bytes each.
+//   LabelsBin = (int32 lid, int32 lb, double lv)* tuples, 16 bytes each.
+// ---------------------------------------------------------------------------
+internal static class Pack
+{
+    public static byte[] EncodeInts(List<int> ids)
+    {
+        int n = ids.Count;
+        var buf = new byte[n * 4];
+        int o = 0;
+        for (int i = 0; i < n; i++)
+        {
+            int v = ids[i];
+            buf[o] = (byte)v;
+            buf[o + 1] = (byte)(v >> 8);
+            buf[o + 2] = (byte)(v >> 16);
+            buf[o + 3] = (byte)(v >> 24);
+            o += 4;
+        }
+        return buf;
+    }
+
+    public static byte[] EncodeLabels(List<int> lids, List<int> lbs, List<double> lvs)
+    {
+        int n = lids.Count;
+        var buf = new byte[n * 16];
+        int o = 0;
+        for (int i = 0; i < n; i++)
+        {
+            int lid = lids[i], lb = lbs[i];
+            long lv = BitConverter.DoubleToInt64Bits(lvs[i]);
+            buf[o] = (byte)lid; buf[o + 1] = (byte)(lid >> 8); buf[o + 2] = (byte)(lid >> 16); buf[o + 3] = (byte)(lid >> 24);
+            buf[o + 4] = (byte)lb; buf[o + 5] = (byte)(lb >> 8); buf[o + 6] = (byte)(lb >> 16); buf[o + 7] = (byte)(lb >> 24);
+            buf[o + 8]  = (byte)lv;        buf[o + 9]  = (byte)(lv >> 8);
+            buf[o + 10] = (byte)(lv >> 16); buf[o + 11] = (byte)(lv >> 24);
+            buf[o + 12] = (byte)(lv >> 32); buf[o + 13] = (byte)(lv >> 40);
+            buf[o + 14] = (byte)(lv >> 48); buf[o + 15] = (byte)(lv >> 56);
+            o += 16;
+        }
+        return buf;
+    }
+
+    // NOTE: SCOPE clusters are x64 little-endian, so BitConverter.ToInt32 /
+    // ToDouble compile to a single aligned/unaligned load + one bounds check,
+    // ~2-3x faster than hand-rolled shift/or.
+    public static int DecodeInt(byte[] buf, int o)
+    {
+        return BitConverter.ToInt32(buf, o);
+    }
+
+    public static double DecodeDouble(byte[] buf, int o)
+    {
+        return BitConverter.ToDouble(buf, o);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Processor: ExplodeByScoreGroupShard
+//   Per input row (ONCE): parse GroupMap into per-shard gid buckets;
+//   parse LabelMap into (lid, lb, lv) tuples.  Then for each score, emit one
+//   row per NON-EMPTY shard carrying the small packed byte[] payloads.
+//
+//   args[0] = edges_bundle.tsv     (RESOURCE basename, score edges)
+//   args[1] = name_id_mapping.tsv  (RESOURCE basename, S+L name -> shortId)
+//   args[2] = group_id_mapping.tsv (RESOURCE basename, GroupId -> shortId)
+//   args[3] = NumGroupShards
 // ---------------------------------------------------------------------------
 public class ExplodeByScoreGroupShard : Processor
 {
     private Dictionary<string, double[]> _scoreEdges;
-    private Dictionary<string, int> _scoreNameToShortId;
-    private int _numGroupShards;
+    private Dictionary<string, double[]> _labelEdges;
+    private Dictionary<string, int>      _scoreNameToShortId;
+    private Dictionary<string, int>      _labelNameToShortId;
+    private Dictionary<string, int>      _groupIdToShortId;
+    private int  _numGroupShards;
     private bool _initialized;
 
     public override Schema Produces(string[] requestedColumns, string[] args, Schema input)
     {
         return new Schema(
             "Grouptime:string, ScoreShortId:int, ScoreBucket:int, GroupShard:int, " +
-            "ScoreValue:double, GroupMap:MAP<string,string>, LabelMap:MAP<string,double?>");
+            "ScoreValue:double, GidsBin:byte[], LabelsBin:byte[]");
     }
 
     private void EnsureInit(string[] args)
     {
         if (_initialized) return;
-        _numGroupShards = int.Parse(args[2], CultureInfo.InvariantCulture);
+        _numGroupShards = int.Parse(args[3], CultureInfo.InvariantCulture);
         if (_numGroupShards <= 0) _numGroupShards = 1;
 
-        _scoreEdges = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        _scoreEdges         = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        _labelEdges         = new Dictionary<string, double[]>(StringComparer.Ordinal);
         _scoreNameToShortId = new Dictionary<string, int>(StringComparer.Ordinal);
+        _labelNameToShortId = new Dictionary<string, int>(StringComparer.Ordinal);
+        _groupIdToShortId   = new Dictionary<string, int>(StringComparer.Ordinal);
 
-        BundleLoader.LoadEdges(args[0], _scoreEdges, null);
-        BundleLoader.LoadNameIdMap(args[1], _scoreNameToShortId, null, null);
+        BundleLoader.LoadEdges(args[0], _scoreEdges, _labelEdges);
+        BundleLoader.LoadNameIdMap(args[1], _scoreNameToShortId, _labelNameToShortId, null);
+        BundleLoader.LoadGroupIdMap(args[2], _groupIdToShortId);
         _initialized = true;
     }
 
     public override IEnumerable<Row> Process(RowSet input, Row output, string[] args)
     {
         EnsureInit(args);
+
+        // Per-shard gid buckets, reused across input rows.
+        var gidsByShard = new List<int>[_numGroupShards];
+        for (int s = 0; s < _numGroupShards; s++) gidsByShard[s] = new List<int>(8);
+
+        var lids = new List<int>(8);
+        var lbs  = new List<int>(8);
+        var lvs  = new List<double>(8);
 
         foreach (Row row in input.Rows)
         {
@@ -383,28 +439,69 @@ public class ExplodeByScoreGroupShard : Processor
             if (labelMap == null || labelMap.Count == 0) continue;
             string grouptime = row["Grouptime"].String;
 
-            foreach (var kv in scoreMap)
+            // ---- ONCE per input row: resolve + shard-bucket gids ----
+            for (int s = 0; s < _numGroupShards; s++) gidsByShard[s].Clear();
+            int totalGids = 0;
+            foreach (var gkv in groupMap)
             {
-                if (!kv.Value.HasValue) continue;
+                if (string.IsNullOrEmpty(gkv.Value)) continue;
+                int sid;
+                if (!_groupIdToShortId.TryGetValue(gkv.Value, out sid)) continue;
+                int sh = (int)((uint)sid % (uint)_numGroupShards);
+                gidsByShard[sh].Add(sid);
+                totalGids++;
+            }
+            if (totalGids == 0) continue;
+
+            // ---- ONCE per input row: resolve label tuples ----
+            lids.Clear(); lbs.Clear(); lvs.Clear();
+            foreach (var lkv in labelMap)
+            {
+                if (!lkv.Value.HasValue) continue;
+                int lid;
+                if (!_labelNameToShortId.TryGetValue(lkv.Key, out lid)) continue;
+                double[] ledges;
+                if (!_labelEdges.TryGetValue(lkv.Key, out ledges)) continue;
+                double lv = lkv.Value.Value;
+                lids.Add(lid);
+                lbs.Add(BundleLoader.BucketIndex(ledges, lv));
+                lvs.Add(lv);
+            }
+            if (lids.Count == 0) continue;
+
+            // Pre-encode label payload (shared across all score x shard emissions).
+            byte[] labelsBin = Pack.EncodeLabels(lids, lbs, lvs);
+
+            // Pre-encode per-shard gid payload (shared across all scores for THIS row).
+            byte[][] gidsBinByShard = new byte[_numGroupShards][];
+            for (int sh = 0; sh < _numGroupShards; sh++)
+            {
+                gidsBinByShard[sh] = (gidsByShard[sh].Count == 0)
+                    ? null
+                    : Pack.EncodeInts(gidsByShard[sh]);
+            }
+
+            // Emit: score x non-empty shard.
+            foreach (var skv in scoreMap)
+            {
+                if (!skv.Value.HasValue) continue;
                 int sId;
-                if (!_scoreNameToShortId.TryGetValue(kv.Key, out sId)) continue;
+                if (!_scoreNameToShortId.TryGetValue(skv.Key, out sId)) continue;
                 double[] sedges;
-                if (!_scoreEdges.TryGetValue(kv.Key, out sedges)) continue;
-                double sv = kv.Value.Value;
+                if (!_scoreEdges.TryGetValue(skv.Key, out sedges)) continue;
+                double sv = skv.Value.Value;
                 int sb = BundleLoader.BucketIndex(sedges, sv);
 
-                // Fan out to each GroupShard, passing raw GroupMap + LabelMap.
-                // The downstream reducer filters group ids by shard and resolves
-                // label name -> shortId / bucket. No CSV build/parse anywhere.
                 for (int sh = 0; sh < _numGroupShards; sh++)
                 {
+                    if (gidsBinByShard[sh] == null) continue;
                     output["Grouptime"].Set(grouptime);
                     output["ScoreShortId"].Set(sId);
                     output["ScoreBucket"].Set(sb);
                     output["GroupShard"].Set(sh);
                     output["ScoreValue"].Set(sv);
-                    output["GroupMap"].Set(groupMap);
-                    output["LabelMap"].Set(labelMap);
+                    output["GidsBin"].Set(gidsBinByShard[sh]);
+                    output["LabelsBin"].Set(labelsBin);
                     yield return output;
                 }
             }
@@ -415,23 +512,11 @@ public class ExplodeByScoreGroupShard : Processor
 // ---------------------------------------------------------------------------
 // Reducer: BucketShardLocalReducer
 //   Partition: (Grouptime, ScoreShortId, ScoreBucket, GroupShard).
-//   Per (gid, lid): rank-sum (binary), label-bucket histogram, score/label
-//   sum/min/max. The latter feed the v4 distribution branch for free.
-//
-//   args[0]=group_id_mapping.tsv, args[1]=edges_bundle.tsv,
-//   args[2]=name_id_mapping.tsv, args[3]=NumGroupShards.
-//   The processor passes raw GroupMap + LabelMap unfiltered; we resolve
-//   GroupId/LabelName -> shortId, label bucket, and shard-filter gids here.
-//   No CSV build / parse anywhere on the hot path.
+//   Hot path: decode GidsBin (G/M ints) + LabelsBin (L tuples), nest-loop
+//   accumulate.  No dict lookups, no string parsing.
 // ---------------------------------------------------------------------------
 public class BucketShardLocalReducer : Reducer
 {
-    private Dictionary<string, int>      _groupIdToShortId;
-    private Dictionary<string, int>      _labelNameToShortId;
-    private Dictionary<string, double[]> _labelEdges;
-    private int _numGroupShards;
-    private bool _initialized;
-
     public override Schema Produces(string[] requestedColumns, string[] args, Schema input)
     {
         return new Schema(
@@ -443,20 +528,6 @@ public class BucketShardLocalReducer : Reducer
             "SumLabel:double, MinLabel:double, MaxLabel:double");
     }
 
-    private void EnsureInit(string[] args)
-    {
-        if (_initialized) return;
-        _groupIdToShortId   = new Dictionary<string, int>(StringComparer.Ordinal);
-        _labelNameToShortId = new Dictionary<string, int>(StringComparer.Ordinal);
-        _labelEdges         = new Dictionary<string, double[]>(StringComparer.Ordinal);
-        BundleLoader.LoadGroupIdMap(args[0], _groupIdToShortId);
-        BundleLoader.LoadEdges(args[1], null, _labelEdges);
-        BundleLoader.LoadNameIdMap(args[2], null, _labelNameToShortId, null);
-        _numGroupShards = int.Parse(args[3], CultureInfo.InvariantCulture);
-        if (_numGroupShards <= 0) _numGroupShards = 1;
-        _initialized = true;
-    }
-
     private sealed class State
     {
         public long   Total, Pos;
@@ -464,9 +535,7 @@ public class BucketShardLocalReducer : Reducer
         public double TieScore;
         public bool   HasTie;
         public long   TieCount, TiePosCount;
-
         public Dictionary<int, long> LabelHist = new Dictionary<int, long>(4);
-
         public double SumScore, SumLabel;
         public double MinScore = double.MaxValue, MaxScore = double.MinValue;
         public double MinLabel = double.MaxValue, MaxLabel = double.MinValue;
@@ -483,16 +552,15 @@ public class BucketShardLocalReducer : Reducer
 
     public override IEnumerable<Row> Reduce(RowSet input, Row output, string[] args)
     {
-        EnsureInit(args);
-
         string grouptime = null;
         int scoreShortId = 0, scoreBucket = 0, groupShard = 0;
         var entries = new Dictionary<long, State>(1024);
 
-        var gids = new List<int>(16);
-        var lids = new List<int>(8);
-        var lbs  = new List<int>(8);
-        var lvs  = new List<double>(8);
+        // Reused per-row buffers for the decoded label tuples. Sized lazily.
+        int[]    lidBuf = new int[8];
+        int[]    lbBuf  = new int[8];
+        double[] lvBuf  = new double[8];
+        int[]    gidBuf = new int[16];
 
         bool first = true;
         foreach (Row row in input.Rows)
@@ -507,50 +575,42 @@ public class BucketShardLocalReducer : Reducer
             }
             double sv = row["ScoreValue"].Double;
 
-            // Resolve + shard-filter group ids directly off the raw GroupMap.
-            gids.Clear();
-            var groupMap = row["GroupMap"].Value as ScopeMap<string, string>;
-            if (groupMap != null)
-            {
-                foreach (var gkv in groupMap)
-                {
-                    if (string.IsNullOrEmpty(gkv.Value)) continue;
-                    int sid;
-                    if (!_groupIdToShortId.TryGetValue(gkv.Value, out sid)) continue;
-                    if ((int)((uint)sid % (uint)_numGroupShards) != groupShard) continue;
-                    gids.Add(sid);
-                }
-            }
-            if (gids.Count == 0) continue;
+            byte[] gidsBin   = row["GidsBin"].Binary;
+            byte[] labelsBin = row["LabelsBin"].Binary;
+            if (gidsBin == null || gidsBin.Length == 0) continue;
+            if (labelsBin == null || labelsBin.Length == 0) continue;
 
-            // Resolve labels directly off the raw LabelMap (no CSV parse).
-            lids.Clear(); lbs.Clear(); lvs.Clear();
-            var labelMap = row["LabelMap"].Value as ScopeMap<string, double?>;
-            if (labelMap != null)
-            {
-                foreach (var lkv in labelMap)
-                {
-                    if (!lkv.Value.HasValue) continue;
-                    int lid;
-                    if (!_labelNameToShortId.TryGetValue(lkv.Key, out lid)) continue;
-                    double[] ledges;
-                    if (!_labelEdges.TryGetValue(lkv.Key, out ledges)) continue;
-                    double lv = lkv.Value.Value;
-                    lids.Add(lid);
-                    lbs.Add(BundleLoader.BucketIndex(ledges, lv));
-                    lvs.Add(lv);
-                }
-            }
-            if (lids.Count == 0) continue;
+            int gN = gidsBin.Length >> 2;     // /4
+            int lN = labelsBin.Length >> 4;   // /16
 
-            for (int gi = 0; gi < gids.Count; gi++)
+            // Decode label tuples ONCE per row (was repeated gN times).
+            if (lN > lidBuf.Length)
             {
-                int gid = gids[gi];
-                for (int li = 0; li < lids.Count; li++)
+                lidBuf = new int[lN];
+                lbBuf  = new int[lN];
+                lvBuf  = new double[lN];
+            }
+            for (int li = 0, lo = 0; li < lN; li++, lo += 16)
+            {
+                lidBuf[li] = BitConverter.ToInt32(labelsBin, lo);
+                lbBuf[li]  = BitConverter.ToInt32(labelsBin, lo + 4);
+                lvBuf[li]  = BitConverter.ToDouble(labelsBin, lo + 8);
+            }
+
+            // Decode gids ONCE per row.
+            if (gN > gidBuf.Length) gidBuf = new int[gN];
+            for (int gi = 0; gi < gN; gi++)
+                gidBuf[gi] = BitConverter.ToInt32(gidsBin, gi << 2);
+
+            for (int gi = 0; gi < gN; gi++)
+            {
+                int gid = gidBuf[gi];
+                for (int li = 0; li < lN; li++)
                 {
-                    int    lid = lids[li];
-                    int    lb  = lbs[li];
-                    double lv  = lvs[li];
+                    int    lid = lidBuf[li];
+                    int    lb  = lbBuf[li];
+                    double lv  = lvBuf[li];
+
                     long key = ((long)(uint)gid << 32) | (uint)lid;
                     State e;
                     if (!entries.TryGetValue(key, out e))
@@ -625,12 +685,7 @@ public class BucketShardLocalReducer : Reducer
 }
 
 // ---------------------------------------------------------------------------
-// Processor: ExplodeScoreEdges
-//   Input  rows: (ScoreName, EdgesCsv) -- one per Score, EdgesCsv sorted asc.
-//   Output rows: (ScoreName, ScoreBucket, ScoreLowerEdge, ScoreUpperEdge),
-//                one per bucket k in [0, len(edges)-1] with
-//                Lower = edges[k], Upper = edges[k+1] or +Inf for the last.
-//   Matches BundleLoader.BucketIndex semantics so ScoreBucket joins line up.
+// Processor: ExplodeScoreEdges (unchanged from v4)
 // ---------------------------------------------------------------------------
 public class ExplodeScoreEdges : Processor
 {
@@ -664,7 +719,7 @@ public class ExplodeScoreEdges : Processor
 }
 
 // ---------------------------------------------------------------------------
-// Reducer: MergeScoreBucketsReducer (UNCHANGED FROM v3)
+// Reducer: MergeScoreBucketsReducer (unchanged from v4)
 // ---------------------------------------------------------------------------
 public class MergeScoreBucketsReducer : Reducer
 {
